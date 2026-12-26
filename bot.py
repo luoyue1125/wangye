@@ -365,7 +365,7 @@ class WangyeOrderBot(discord.Client):
         )
         mention_text = customer_member.mention if customer_member else ""
         await ticket_channel.send(f"{mention_text}\n{summary}".strip())
-        await message.reply(f"已创建工单频道：{ticket_channel.mention}", mention_author=False)
+        await message.reply(f"已创建工单频道：{ticket_channel.mention}""提示：网页与频道同步可能有 1–2 分钟延迟，请耐心等待接待回复。", mention_author=False)
 
 
 if __name__ == "__main__":
