@@ -1,9 +1,12 @@
 import asyncio
+import json
 import os
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
+import aiohttp
 import discord
 from dotenv import load_dotenv
 
@@ -19,6 +22,11 @@ STAFF_ROLE_ID = int(STAFF_ROLE_ID_RAW) if STAFF_ROLE_ID_RAW else None
 
 VOICE_CHANNEL_ID_RAW = os.environ.get("VOICE_CHANNEL_ID", "").strip()
 VOICE_CHANNEL_ID = int(VOICE_CHANNEL_ID_RAW) if VOICE_CHANNEL_ID_RAW else None
+
+WORKER_API_BASE = os.environ.get("WORKER_API_BASE", "").strip().rstrip("/")
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
+
+MAP_FILE = Path(__file__).with_name("ticket_map.json")
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -57,6 +65,7 @@ def extract_fields(message: discord.Message) -> dict:
         "kind": "",
         "schedule": "",
         "discord_user": "",
+        "order_id": "",
         "note": message.content.strip(),
     }
     if message.embeds:
@@ -69,6 +78,7 @@ def extract_fields(message: discord.Message) -> dict:
             "类型": "kind",
             "时间段": "schedule",
             "顾客 Discord": "discord_user",
+            "订单号": "order_id",
         }
         for f in emb.fields:
             key = mapping.get(f.name.strip())
@@ -82,16 +92,45 @@ def parse_user_id(raw: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def load_ticket_map() -> dict[int, str]:
+    if not MAP_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(MAP_FILE.read_text(encoding="utf-8"))
+        return {int(k): str(v) for k, v in raw.items()}
+    except Exception:
+        return {}
+
+
+def save_ticket_map(mapping: dict[int, str]) -> None:
+    try:
+        MAP_FILE.write_text(
+            json.dumps({str(k): v for k, v in mapping.items()}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        print(f"[map] save error: {exc}")
+
+
 class WangyeOrderBot(discord.Client):
     def __init__(self):
         super().__init__(intents=intents)
         self.processed_ids: set[int] = set()
+        self.channel_to_order: dict[int, str] = load_ticket_map()
         self._voice_task: asyncio.Task | None = None
+        self._http: aiohttp.ClientSession | None = None
 
     async def on_ready(self):
         print(f"Logged in as {self.user} ({self.user.id})")
+        if self._http is None or self._http.closed:
+            self._http = aiohttp.ClientSession()
         if VOICE_CHANNEL_ID and (self._voice_task is None or self._voice_task.done()):
             self._voice_task = asyncio.create_task(self.voice_keepalive_loop())
+
+    async def close(self):
+        if self._http and not self._http.closed:
+            await self._http.close()
+        await super().close()
 
     async def voice_keepalive_loop(self):
         await self.wait_until_ready()
@@ -111,10 +150,53 @@ class WangyeOrderBot(discord.Client):
                 print(f"[voice] keepalive error: {exc}")
             await asyncio.sleep(20)
 
-    async def on_message(self, message: discord.Message):
-        if message.channel.id != INTAKE_CHANNEL_ID:
+    async def sync_reply_to_worker(self, order_key: str, message: discord.Message) -> None:
+        if not WORKER_API_BASE or not ADMIN_TOKEN:
             return
-        if message.author.id == self.user.id:
+        if self._http is None or self._http.closed:
+            self._http = aiohttp.ClientSession()
+
+        payload = {
+            "order": order_key,
+            "id": str(message.id),
+            "author": message.author.display_name,
+            "content": message.content[:1000],
+            "ts": message.created_at.isoformat(),
+        }
+        try:
+            async with self._http.post(
+                f"{WORKER_API_BASE}/api/reply",
+                headers={
+                    "Authorization": f"Bearer {ADMIN_TOKEN}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                if resp.status >= 400:
+                    detail = await resp.text()
+                    print(f"[reply-sync] failed {resp.status}: {detail[:200]}")
+        except Exception as exc:
+            print(f"[reply-sync] error: {exc}")
+
+    async def on_message(self, message: discord.Message):
+        if self.user and message.author.id == self.user.id:
+            return
+
+        # 1. 工单频道回复回推到 Cloudflare Worker
+        order_key = self.channel_to_order.get(message.channel.id)
+        if not order_key and isinstance(message.channel, discord.TextChannel):
+            if message.channel.category_id == CATEGORY_ID and message.channel.name.startswith("order-"):
+                order_key = message.channel.name
+                self.channel_to_order[message.channel.id] = order_key
+                save_ticket_map(self.channel_to_order)
+
+        if order_key and not message.author.bot and message.content.strip():
+            await self.sync_reply_to_worker(order_key, message)
+            return
+
+        # 2. 监听 #wangye 报单卡片并自动建私密工单频道
+        if message.channel.id != INTAKE_CHANNEL_ID:
             return
         if message.id in self.processed_ids:
             return
@@ -159,8 +241,8 @@ class WangyeOrderBot(discord.Client):
                 send_messages=True,
             )
 
-        slug = re.sub(r"[^a-z0-9]+", "-", (info["game"] or "order").lower()).strip("-")[:12] or "order"
-        channel_name = f"{slug}-{str(message.id)[-4:]}"
+        suffix = str(message.id)[-4:]
+        channel_name = f"order-{suffix}"
 
         try:
             ticket_channel = await guild.create_text_channel(
@@ -173,8 +255,13 @@ class WangyeOrderBot(discord.Client):
             await message.reply(f"自动建频道失败：`{exc}`", mention_author=False)
             return
 
+        mapped_order = info["order_id"] or channel_name
+        self.channel_to_order[ticket_channel.id] = mapped_order
+        save_ticket_map(self.channel_to_order)
+
         summary = (
             "新网页报单已建频道\n"
+            f"- 单号：{mapped_order}\n"
             f"- 游戏：{info['game'] or '未填'}\n"
             f"- 区服：{info['server'] or '未填'}\n"
             f"- 类型：{info['kind'] or '未填'}\n"
