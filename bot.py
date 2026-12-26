@@ -361,6 +361,7 @@ class WangyeOrderBot(discord.Client):
             f"- 时间段：{info['schedule'] or '未填'}\n"
             f"- 顾客 Discord：{info['discord_user'] or '未填'}\n"
             f"- 需求：{info['note'] or '无'}"
+            f"提示：网页与频道同步可能有 1–2 分钟延迟，请耐心等待接待回复。"
         )
         mention_text = customer_member.mention if customer_member else ""
         await ticket_channel.send(f"{mention_text}\n{summary}".strip())
