@@ -129,6 +129,7 @@ class WangyeOrderBot(discord.Client):
         super().__init__(intents=intents)
         self.processed_ids: set[int] = set()
         self.channel_to_order: dict[int, str] = load_ticket_map()
+        self.inflight_orders: set[str] = set()
         self._voice_task: asyncio.Task | None = None
         self._outbox_task: asyncio.Task | None = None
         self._http: aiohttp.ClientSession | None = None
@@ -172,46 +173,69 @@ class WangyeOrderBot(discord.Client):
             try:
                 guild = self.get_guild(GUILD_ID)
                 if guild and self._http and not self._http.closed:
-                    targets: dict[str, int] = {
-                        order: ch_id for ch_id, order in self.channel_to_order.items()
-                    }
+                    async with self._http.get(
+                        f"{WORKER_API_BASE}/api/message",
+                        params={"list": "1"},
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=5),
+                    ) as resp:
+                        if resp.status != 200:
+                            await asyncio.sleep(2.5)
+                            continue
+                        index_data = await resp.json()
+                        pending_orders = [
+                            str(o).strip().lower()
+                            for o in (index_data.get("orders") or [])
+                            if str(o).strip()
+                        ]
+
+                    order_to_ch = {order: ch_id for ch_id, order in self.channel_to_order.items()}
                     for ch in guild.text_channels:
                         if ch.category_id == CATEGORY_ID and ch.name.startswith("order-"):
-                            targets.setdefault(ch.name, ch.id)
+                            order_to_ch.setdefault(ch.name, ch.id)
 
-                    for order, ch_id in targets.items():
-                        async with self._http.get(
-                            f"{WORKER_API_BASE}/api/message",
-                            params={"order": order},
-                            headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=6),
-                        ) as resp:
-                            if resp.status != 200:
-                                continue
-                            data = await resp.json()
-                            msgs = data.get("messages") or []
-                            if not msgs:
-                                continue
+                    for order in pending_orders[:10]:
+                        if order in self.inflight_orders:
+                            continue
+                        ch_id = order_to_ch.get(order)
+                        if not ch_id:
+                            continue
+                        channel = guild.get_channel(ch_id)
+                        if not isinstance(channel, discord.TextChannel):
+                            continue
 
-                            channel = guild.get_channel(ch_id)
-                            if not isinstance(channel, discord.TextChannel):
-                                continue
-
-                            for m in msgs:
-                                author = str(m.get("author") or "顾客")
-                                content = str(m.get("content") or "")
-                                await channel.send(f"**[网页·{author}]** {content}")
-
+                        self.inflight_orders.add(order)
+                        try:
                             async with self._http.get(
                                 f"{WORKER_API_BASE}/api/message",
-                                params={"order": order, "ack": "1"},
+                                params={"order": order},
                                 headers=headers,
                                 timeout=aiohttp.ClientTimeout(total=6),
-                            ):
-                                pass
+                            ) as resp:
+                                if resp.status != 200:
+                                    continue
+                                data = await resp.json()
+                                msgs = data.get("messages") or []
+                                if not msgs:
+                                    continue
+
+                                for m in msgs:
+                                    author = str(m.get("author") or "顾客")
+                                    content = str(m.get("content") or "")
+                                    await channel.send(f"**[网页·{author}]** {content}")
+
+                                async with self._http.get(
+                                    f"{WORKER_API_BASE}/api/message",
+                                    params={"order": order, "ack": "1"},
+                                    headers=headers,
+                                    timeout=aiohttp.ClientTimeout(total=6),
+                                ):
+                                    pass
+                        finally:
+                            self.inflight_orders.discard(order)
             except Exception as exc:
                 print(f"[outbox] error: {exc}")
-            await asyncio.sleep(4)
+            await asyncio.sleep(2.5)
 
     async def sync_map_to_worker(self, order_key: str, channel_id: int, source_msg_id: int) -> None:
         if not WORKER_API_BASE or not ADMIN_TOKEN:
@@ -251,6 +275,7 @@ class WangyeOrderBot(discord.Client):
             "order": order_key,
             "channel_id": str(message.channel.id),
             "id": str(message.id),
+            "role": "staff",
             "author": message.author.display_name,
             "content": message.content[:1000],
             "ts": message.created_at.isoformat(),
@@ -360,12 +385,15 @@ class WangyeOrderBot(discord.Client):
             f"- 类型：{info['kind'] or '未填'}\n"
             f"- 时间段：{info['schedule'] or '未填'}\n"
             f"- 顾客 Discord：{info['discord_user'] or '未填'}\n"
-            f"- 需求：{info['note'] or '无'}"
-            f"提示：网页与频道同步可能有 1–2 分钟延迟，请耐心等待接待回复。"
+            f"- 需求：{info['note'] or '无'}\n"
+            "提示：网页与频道同步可能有 1–2 分钟延迟，请耐心等待接待回复。"
         )
         mention_text = customer_member.mention if customer_member else ""
         await ticket_channel.send(f"{mention_text}\n{summary}".strip())
-        await message.reply(f"已创建工单频道：{ticket_channel.mention}""提示：网页与频道同步可能有 1–2 分钟延迟，请耐心等待接待回复。", mention_author=False)
+        await message.reply(
+            f"已创建工单频道：{ticket_channel.mention}（同步可能有 1–2 分钟延迟）",
+            mention_author=False,
+        )
 
 
 if __name__ == "__main__":
