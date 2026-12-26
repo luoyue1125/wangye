@@ -183,7 +183,6 @@ class WangyeOrderBot(discord.Client):
         if self.user and message.author.id == self.user.id:
             return
 
-        # 1. 工单频道回复回推到 Cloudflare Worker
         order_key = self.channel_to_order.get(message.channel.id)
         if not order_key and isinstance(message.channel, discord.TextChannel):
             if message.channel.category_id == CATEGORY_ID and message.channel.name.startswith("order-"):
@@ -195,7 +194,6 @@ class WangyeOrderBot(discord.Client):
             await self.sync_reply_to_worker(order_key, message)
             return
 
-        # 2. 监听 #wangye 报单卡片并自动建私密工单频道
         if message.channel.id != INTAKE_CHANNEL_ID:
             return
         if message.id in self.processed_ids:
