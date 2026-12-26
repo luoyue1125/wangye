@@ -130,6 +130,7 @@ class WangyeOrderBot(discord.Client):
         self.processed_ids: set[int] = set()
         self.channel_to_order: dict[int, str] = load_ticket_map()
         self._voice_task: asyncio.Task | None = None
+        self._outbox_task: asyncio.Task | None = None
         self._http: aiohttp.ClientSession | None = None
 
     async def on_ready(self):
@@ -138,6 +139,8 @@ class WangyeOrderBot(discord.Client):
             self._http = aiohttp.ClientSession()
         if VOICE_CHANNEL_ID and (self._voice_task is None or self._voice_task.done()):
             self._voice_task = asyncio.create_task(self.voice_keepalive_loop())
+        if WORKER_API_BASE and ADMIN_TOKEN and (self._outbox_task is None or self._outbox_task.done()):
+            self._outbox_task = asyncio.create_task(self.web_outbox_loop())
 
     async def close(self):
         if self._http and not self._http.closed:
@@ -161,6 +164,54 @@ class WangyeOrderBot(discord.Client):
             except Exception as exc:
                 print(f"[voice] keepalive error: {exc}")
             await asyncio.sleep(20)
+
+    async def web_outbox_loop(self):
+        await self.wait_until_ready()
+        headers = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+        while not self.is_closed():
+            try:
+                guild = self.get_guild(GUILD_ID)
+                if guild and self._http and not self._http.closed:
+                    targets: dict[str, int] = {
+                        order: ch_id for ch_id, order in self.channel_to_order.items()
+                    }
+                    for ch in guild.text_channels:
+                        if ch.category_id == CATEGORY_ID and ch.name.startswith("order-"):
+                            targets.setdefault(ch.name, ch.id)
+
+                    for order, ch_id in targets.items():
+                        async with self._http.get(
+                            f"{WORKER_API_BASE}/api/message",
+                            params={"order": order},
+                            headers=headers,
+                            timeout=aiohttp.ClientTimeout(total=6),
+                        ) as resp:
+                            if resp.status != 200:
+                                continue
+                            data = await resp.json()
+                            msgs = data.get("messages") or []
+                            if not msgs:
+                                continue
+
+                            channel = guild.get_channel(ch_id)
+                            if not isinstance(channel, discord.TextChannel):
+                                continue
+
+                            for m in msgs:
+                                author = str(m.get("author") or "顾客")
+                                content = str(m.get("content") or "")
+                                await channel.send(f"**[网页·{author}]** {content}")
+
+                            async with self._http.get(
+                                f"{WORKER_API_BASE}/api/message",
+                                params={"order": order, "ack": "1"},
+                                headers=headers,
+                                timeout=aiohttp.ClientTimeout(total=6),
+                            ):
+                                pass
+            except Exception as exc:
+                print(f"[outbox] error: {exc}")
+            await asyncio.sleep(4)
 
     async def sync_map_to_worker(self, order_key: str, channel_id: int, source_msg_id: int) -> None:
         if not WORKER_API_BASE or not ADMIN_TOKEN:
@@ -314,63 +365,7 @@ class WangyeOrderBot(discord.Client):
         mention_text = customer_member.mention if customer_member else ""
         await ticket_channel.send(f"{mention_text}\n{summary}".strip())
         await message.reply(f"已创建工单频道：{ticket_channel.mention}", mention_author=False)
-async def on_ready(self):
-        print(f"Logged in as {self.user} ({self.user.id})")
-        if self._http is None or self._http.closed:
-            self._http = aiohttp.ClientSession()
-        if VOICE_CHANNEL_ID and (self._voice_task is None or self._voice_task.done()):
-            self._voice_task = asyncio.create_task(self.voice_keepalive_loop())
-        if WORKER_API_BASE and ADMIN_TOKEN:
-            asyncio.create_task(self.web_outbox_loop())
 
-    async def web_outbox_loop(self):
-        await self.wait_until_ready()
-        headers = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
-        while not self.is_closed():
-            try:
-                guild = self.get_guild(GUILD_ID)
-                if guild and self._http and not self._http.closed:
-                    # 收集当前已知的 order -> channel_id
-                    targets: dict[str, int] = {
-                        order: ch_id for ch_id, order in self.channel_to_order.items()
-                    }
-                    for ch in guild.text_channels:
-                        if ch.category_id == CATEGORY_ID and ch.name.startswith("order-"):
-                            targets.setdefault(ch.name, ch.id)
-
-                    for order, ch_id in targets.items():
-                        async with self._http.get(
-                            f"{WORKER_API_BASE}/api/message",
-                            params={"order": order},
-                            headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=6),
-                        ) as resp:
-                            if resp.status != 200:
-                                continue
-                            data = await resp.json()
-                            msgs = data.get("messages") or []
-                            if not msgs:
-                                continue
-
-                            channel = guild.get_channel(ch_id)
-                            if not isinstance(channel, discord.TextChannel):
-                                continue
-
-                            for m in msgs:
-                                author = str(m.get("author") or "顾客")
-                                content = str(m.get("content") or "")
-                                await channel.send(f"**[网页·{author}]** {content}")
-
-                            async with self._http.get(
-                                f"{WORKER_API_BASE}/api/message",
-                                params={"order": order, "ack": "1"},
-                                headers=headers,
-                                timeout=aiohttp.ClientTimeout(total=6),
-                            ):
-                                pass
-            except Exception as exc:
-                print(f"[outbox] error: {exc}")
-            await asyncio.sleep(4)
 
 if __name__ == "__main__":
     start_health_server()
