@@ -58,6 +58,18 @@ def start_health_server() -> None:
     print(f"[health] listening on 0.0.0.0:{port}")
 
 
+def normalize_order_key(raw: str, fallback_msg_id: int) -> str:
+    s = (raw or "").strip().lower()
+    s = re.sub(r"[^a-z0-9_-]", "", s)
+    if s.startswith("order-") and len(s) > 6:
+        return s[:32]
+    if s.isdigit():
+        return f"order-{s}"[:32]
+    if s:
+        return f"order-{s}"[:32]
+    return f"order-{str(fallback_msg_id)[-4:]}"
+
+
 def extract_fields(message: discord.Message) -> dict:
     data = {
         "game": "",
@@ -150,6 +162,34 @@ class WangyeOrderBot(discord.Client):
                 print(f"[voice] keepalive error: {exc}")
             await asyncio.sleep(20)
 
+    async def sync_map_to_worker(self, order_key: str, channel_id: int, source_msg_id: int) -> None:
+        if not WORKER_API_BASE or not ADMIN_TOKEN:
+            return
+        if self._http is None or self._http.closed:
+            self._http = aiohttp.ClientSession()
+
+        payload = {
+            "event": "map",
+            "order": order_key,
+            "channel_id": str(channel_id),
+            "source_message_id": str(source_msg_id),
+        }
+        try:
+            async with self._http.post(
+                f"{WORKER_API_BASE}/api/reply",
+                headers={
+                    "Authorization": f"Bearer {ADMIN_TOKEN}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                if resp.status >= 400:
+                    detail = await resp.text()
+                    print(f"[map-sync] status {resp.status}: {detail[:200]}")
+        except Exception as exc:
+            print(f"[map-sync] error: {exc}")
+
     async def sync_reply_to_worker(self, order_key: str, message: discord.Message) -> None:
         if not WORKER_API_BASE or not ADMIN_TOKEN:
             return
@@ -158,6 +198,7 @@ class WangyeOrderBot(discord.Client):
 
         payload = {
             "order": order_key,
+            "channel_id": str(message.channel.id),
             "id": str(message.id),
             "author": message.author.display_name,
             "content": message.content[:1000],
@@ -239,23 +280,26 @@ class WangyeOrderBot(discord.Client):
                 send_messages=True,
             )
 
-        suffix = str(message.id)[-4:]
-        channel_name = f"order-{suffix}"
+        mapped_order = normalize_order_key(info["order_id"], message.id)
+        channel_name = mapped_order
+        existing_names = {c.name for c in guild.text_channels}
+        if channel_name in existing_names:
+            channel_name = f"{mapped_order}-{str(message.id)[-2:]}"[:32]
 
         try:
             ticket_channel = await guild.create_text_channel(
                 name=channel_name,
                 category=category,
                 overwrites=overwrites,
-                reason=f"Wangye order {message.id}",
+                reason=f"Wangye order {mapped_order} ({message.id})",
             )
         except discord.HTTPException as exc:
             await message.reply(f"自动建频道失败：`{exc}`", mention_author=False)
             return
 
-        mapped_order = info["order_id"] or channel_name
         self.channel_to_order[ticket_channel.id] = mapped_order
         save_ticket_map(self.channel_to_order)
+        await self.sync_map_to_worker(mapped_order, ticket_channel.id, message.id)
 
         summary = (
             "新网页报单已建频道\n"
