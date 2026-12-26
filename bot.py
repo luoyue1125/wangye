@@ -1,5 +1,9 @@
+import asyncio
 import os
 import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import discord
 from dotenv import load_dotenv
 
@@ -9,12 +13,41 @@ TOKEN = os.environ["DISCORD_TOKEN"]
 GUILD_ID = int(os.environ.get("GUILD_ID", "1575543369218658447"))
 INTAKE_CHANNEL_ID = int(os.environ.get("INTAKE_CHANNEL_ID", "1586234040409792542"))
 CATEGORY_ID = int(os.environ.get("CATEGORY_ID", "1575633502693494845"))
+
 STAFF_ROLE_ID_RAW = os.environ.get("STAFF_ROLE_ID", "").strip()
 STAFF_ROLE_ID = int(STAFF_ROLE_ID_RAW) if STAFF_ROLE_ID_RAW else None
+
+VOICE_CHANNEL_ID_RAW = os.environ.get("VOICE_CHANNEL_ID", "").strip()
+VOICE_CHANNEL_ID = int(VOICE_CHANNEL_ID_RAW) if VOICE_CHANNEL_ID_RAW else None
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server() -> None:
+    port = int(os.environ.get("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    print(f"[health] listening on 0.0.0.0:{port}")
 
 
 def extract_fields(message: discord.Message) -> dict:
@@ -53,9 +86,30 @@ class WangyeOrderBot(discord.Client):
     def __init__(self):
         super().__init__(intents=intents)
         self.processed_ids: set[int] = set()
+        self._voice_task: asyncio.Task | None = None
 
     async def on_ready(self):
         print(f"Logged in as {self.user} ({self.user.id})")
+        if VOICE_CHANNEL_ID and (self._voice_task is None or self._voice_task.done()):
+            self._voice_task = asyncio.create_task(self.voice_keepalive_loop())
+
+    async def voice_keepalive_loop(self):
+        await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                guild = self.get_guild(GUILD_ID)
+                channel = guild.get_channel(VOICE_CHANNEL_ID) if guild else None
+                if isinstance(channel, discord.VoiceChannel):
+                    vc = guild.voice_client
+                    if vc is None or not vc.is_connected():
+                        await channel.connect(self_mute=True, self_deaf=True, reconnect=True)
+                        print(f"[voice] connected to {channel.name} ({channel.id})")
+                    elif vc.channel.id != channel.id:
+                        await vc.move_to(channel)
+                        print(f"[voice] moved to {channel.name} ({channel.id})")
+            except Exception as exc:
+                print(f"[voice] keepalive error: {exc}")
+            await asyncio.sleep(20)
 
     async def on_message(self, message: discord.Message):
         if message.channel.id != INTAKE_CHANNEL_ID:
@@ -120,7 +174,7 @@ class WangyeOrderBot(discord.Client):
             return
 
         summary = (
-            f"新网页报单已建频道\n"
+            "新网页报单已建频道\n"
             f"- 游戏：{info['game'] or '未填'}\n"
             f"- 区服：{info['server'] or '未填'}\n"
             f"- 类型：{info['kind'] or '未填'}\n"
@@ -134,4 +188,5 @@ class WangyeOrderBot(discord.Client):
 
 
 if __name__ == "__main__":
+    start_health_server()
     WangyeOrderBot().run(TOKEN)
